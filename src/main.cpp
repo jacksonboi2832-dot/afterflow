@@ -9460,6 +9460,8 @@ finally {
         }
     }
 
+    void clearMotion(); // the motion tracker lives with the simulation code below
+
     void dropGhosts() {
         for (auto** ghostSlot : { &state.ghostPlayer1, &state.ghostPlayer2 }) {
             if (*ghostSlot) {
