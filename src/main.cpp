@@ -9879,27 +9879,35 @@ finally {
 
     // ---------------------------------------------------------------- motion tracker
     // The ghost runs its collisions against the level as it is at the moment of the
-    // click. Objects driven by move triggers (moving saws, sliding spikes, moving
-    // blocks) keep going in the real game, so a ghost that checks them where they are
-    // now gets the verdict wrong: it holds back clicks that were fine and lets
-    // through clicks that run into a hazard that is about to arrive.
+    // click. Objects driven by move and rotate triggers (moving saws, sliding spikes,
+    // spinning arms, orbiting blocks) keep going in the real game, so a ghost that
+    // checks them where they are now gets the verdict wrong: it holds back clicks that
+    // were fine and lets through clicks that run into a hazard that is about to arrive.
     //
-    // The tracker measures how fast every moving collidable object is going, from
-    // the real game only (never from a simulation), and the simulated collision pass
-    // places each of those objects where that velocity puts it at the simulated tick,
-    // then puts it straight back. Nothing outside a single collision call ever sees
-    // a moved object.
+    // The tracker measures how every moving collidable object is going, from the real
+    // game only (never from a simulation): its velocity, its spin rate, and - when it
+    // both moves and spins, as everything a rotate trigger swings around a center does
+    // - the center of the circle it is travelling on. The simulated collision pass
+    // places each of those objects where that motion puts it at the simulated tick
+    // (along its circle when it has one, in a straight line otherwise, turned by its
+    // spin), then puts it straight back. Nothing outside a single collision call ever
+    // sees a moved object.
     //
-    // Limits, on purpose: motion is extrapolated in a straight line at the current
-    // speed (eased moves and moves that stop mid-window are approximated), rotation is
-    // not predicted, and the extrapolation is capped at MOTION_MAX_LOOKAHEAD_SECONDS.
+    // Limits, on purpose: motion keeps its current speed and spin (eased moves and
+    // moves that stop mid-window are approximated), and the extrapolation is capped at
+    // MOTION_MAX_LOOKAHEAD_SECONDS.
 
     constexpr double MOTION_STALE_SECONDS = 0.05;          // a mover that has not moved for this long is treated as stopped
-    constexpr double MOTION_MAX_SAMPLE_GAP_SECONDS = 0.1;  // two position changes further apart than this give no velocity
+    constexpr double MOTION_MAX_SAMPLE_GAP_SECONDS = 0.1;  // two changes further apart than this give no rate
     constexpr double MOTION_MAX_SPEED = 6000.0;            // units/s; above this it was a teleport, not a move
     constexpr double MOTION_MIN_SPEED = 1.0;               // units/s; below this it is standing still
+    constexpr double MOTION_MAX_SPIN = 7200.0;             // degrees/s; above this it was a snap, not a spin
+    constexpr double MOTION_MIN_SPIN = 1.0;                // degrees/s
+    constexpr double MOTION_MAX_ORBIT_RADIUS = 3000.0;     // a "circle" this big is a straight line
     constexpr double MOTION_MAX_LOOKAHEAD_SECONDS = 0.6;
     constexpr double MOTION_POSITION_EPSILON = 0.001;
+    constexpr double MOTION_ANGLE_EPSILON = 0.001;
+    constexpr double MOTION_PI = 3.14159265358979323846;
     constexpr float MOTION_RIDER_MARGIN = 4.f;
     constexpr size_t MOTION_TABLE_LIMIT = 20000;
 
@@ -9907,12 +9915,23 @@ finally {
     constexpr uint64_t MOTION_SOLID_TYPES = typeBit(GameObjectType::Solid) | typeBit(GameObjectType::Slope);
 
     struct MotionRecord {
+        // position
         double x = 0.0, y = 0.0;          // last position seen
         double clock = -1.0;              // motion clock of the last position change
         double anchorX = 0.0, anchorY = 0.0;
         double anchorClock = -1.0;        // position as of an earlier tick, for the velocity
         double vx = 0.0, vy = 0.0;
         bool hasVelocity = false;
+        // rotation (cocos degrees, clockwise positive)
+        double angle = 0.0;
+        double angleClock = -1.0;
+        double anchorAngle = 0.0;
+        double anchorAngleClock = -1.0;
+        double spin = 0.0;                // degrees per second
+        bool hasSpin = false;
+        // the circle the object travels on, when it moves and spins together
+        double orbitX = 0.0, orbitY = 0.0;
+        bool hasOrbit = false;
     };
 
     std::unordered_map<GameObject*, MotionRecord> g_motion;
@@ -9922,6 +9941,9 @@ finally {
         double x, y;
         CCPoint lastPosition;
         float unmodifiedX, unmodifiedY;
+        float rotation;
+        bool rotated;
+        bool isRotationAligned;
     };
 
     void clearMotion() {
@@ -9933,22 +9955,83 @@ finally {
         return objectType < 64 && (MOTION_OBJECT_TYPES & (1ull << objectType)) != 0;
     }
 
+    // signed difference a - b, wrapped into [-180, 180)
+    double angleDelta(double a, double b) {
+        double delta = std::fmod(a - b + 180.0, 360.0);
+        if (delta < 0.0) {
+            delta += 360.0;
+        }
+        return delta - 180.0;
+    }
+
+    // the record for an object; a new one starts at the object's current position and
+    // angle, and only the next change gives it a rate
+    MotionRecord* motionRecordFor(GameObject* gameObject, bool& isNew) {
+        isNew = false;
+        auto found = g_motion.find(gameObject);
+        if (found != g_motion.end()) {
+            return &found->second;
+        }
+        if (g_motion.size() >= MOTION_TABLE_LIMIT) {
+            return nullptr;
+        }
+        isNew = true;
+        auto& record = g_motion[gameObject];
+        record.x = gameObject->m_positionX;
+        record.y = gameObject->m_positionY;
+        record.clock = state.motionClock;
+        record.angle = gameObject->getRotation();
+        record.angleClock = state.motionClock;
+        return &record;
+    }
+
+    // An object a rotate trigger swings around a center both moves and spins, by the
+    // same angle, over the same tick. Two positions and the angle between them pin the
+    // center down: it is the point where the chord between them subtends that angle.
+    void updateOrbit(MotionRecord& record) {
+        record.hasOrbit = false;
+        if (!record.hasVelocity || !record.hasSpin) {
+            return;
+        }
+        // both rates must come from the same interval, or they do not describe one turn
+        if (std::abs(record.clock - record.angleClock) > 1e-9 || std::abs(record.anchorClock - record.anchorAngleClock) > 1e-9) {
+            return;
+        }
+        // cocos turns clockwise for positive degrees; the geometry below is counter-clockwise
+        double turn = -angleDelta(record.angle, record.anchorAngle) * MOTION_PI / 180.0;
+        if (std::abs(turn) < 1e-4) {
+            return;
+        }
+        double chordX = record.x - record.anchorX;
+        double chordY = record.y - record.anchorY;
+        double chord = std::sqrt(chordX * chordX + chordY * chordY);
+        if (chord < 0.01) {
+            return;
+        }
+        // the center sits on the chord's left normal for a counter-clockwise turn
+        double offset = (chord * 0.5) / std::tan(turn * 0.5);
+        double centerX = (record.x + record.anchorX) * 0.5 - chordY / chord * offset;
+        double centerY = (record.y + record.anchorY) * 0.5 + chordX / chord * offset;
+        double radiusX = record.x - centerX;
+        double radiusY = record.y - centerY;
+        if (radiusX * radiusX + radiusY * radiusY > MOTION_MAX_ORBIT_RADIUS * MOTION_MAX_ORBIT_RADIUS) {
+            return;
+        }
+        record.orbitX = centerX;
+        record.orbitY = centerY;
+        record.hasOrbit = true;
+    }
+
     void recordMotion(GameObject* gameObject) {
+        bool isNew = false;
+        auto* recordPointer = motionRecordFor(gameObject, isNew);
+        if (!recordPointer || isNew) {
+            return;
+        }
+        auto& record = *recordPointer;
         double positionX = gameObject->m_positionX;
         double positionY = gameObject->m_positionY;
         double now = state.motionClock;
-        auto found = g_motion.find(gameObject);
-        if (found == g_motion.end()) {
-            if (g_motion.size() >= MOTION_TABLE_LIMIT) {
-                return;
-            }
-            auto& record = g_motion[gameObject];
-            record.x = positionX;
-            record.y = positionY;
-            record.clock = now;
-            return;
-        }
-        auto& record = found->second;
         if (std::abs(positionX - record.x) < MOTION_POSITION_EPSILON && std::abs(positionY - record.y) < MOTION_POSITION_EPSILON) {
             return;
         }
@@ -9959,11 +10042,12 @@ finally {
             record.anchorClock = record.clock;
             record.clock = now;
         }
-        // a second change on the same tick (two move triggers on one group) just
-        // moves the end point; the anchor stays where the tick started
+        // a second change on the same tick (two triggers on one group) just moves the
+        // end point; the anchor stays where the tick started
         record.x = positionX;
         record.y = positionY;
         record.hasVelocity = false;
+        record.hasOrbit = false;
         double elapsed = record.clock - record.anchorClock;
         if (record.anchorClock < 0.0 || elapsed <= 0.0 || elapsed > MOTION_MAX_SAMPLE_GAP_SECONDS) {
             return;
@@ -9977,32 +10061,73 @@ finally {
         record.vx = velocityX;
         record.vy = velocityY;
         record.hasVelocity = true;
+        updateOrbit(record);
+    }
+
+    void recordSpin(GameObject* gameObject) {
+        bool isNew = false;
+        auto* recordPointer = motionRecordFor(gameObject, isNew);
+        if (!recordPointer || isNew) {
+            return;
+        }
+        auto& record = *recordPointer;
+        double currentAngle = gameObject->getRotation();
+        double now = state.motionClock;
+        if (std::abs(angleDelta(currentAngle, record.angle)) < MOTION_ANGLE_EPSILON) {
+            return;
+        }
+        if (record.angleClock != now) {
+            record.anchorAngle = record.angle;
+            record.anchorAngleClock = record.angleClock;
+            record.angleClock = now;
+        }
+        record.angle = currentAngle;
+        record.hasSpin = false;
+        record.hasOrbit = false;
+        double elapsed = record.angleClock - record.anchorAngleClock;
+        if (record.anchorAngleClock < 0.0 || elapsed <= 0.0 || elapsed > MOTION_MAX_SAMPLE_GAP_SECONDS) {
+            return;
+        }
+        double spin = angleDelta(record.angle, record.anchorAngle) / elapsed;
+        if (std::abs(spin) < MOTION_MIN_SPIN || std::abs(spin) > MOTION_MAX_SPIN) {
+            return;
+        }
+        record.spin = spin;
+        record.hasSpin = true;
+        updateOrbit(record);
     }
 
     // a cheap filter for the per-tick sampling of the real player's neighbourhood:
-    // an object that sits on its level-data position has never been moved
+    // an object that sits on its level-data position and angle has never been moved
     bool hasLeftStartPosition(GameObject* gameObject) {
         return std::abs(gameObject->m_positionX - gameObject->m_startPosition.x) > 0.01 ||
-               std::abs(gameObject->m_positionY - gameObject->m_startPosition.y) > 0.01;
+               std::abs(gameObject->m_positionY - gameObject->m_startPosition.y) > 0.01 ||
+               std::abs(angleDelta(gameObject->getRotation(), gameObject->m_startRotationX)) > 0.01;
     }
 
-    bool motionVelocity(GameObject* gameObject, double& velocityX, double& velocityY) {
+    struct MotionNow {
+        bool moves = false, spins = false, orbits = false;
+        double vx = 0.0, vy = 0.0, spin = 0.0, orbitX = 0.0, orbitY = 0.0;
+    };
+
+    bool motionNow(GameObject* gameObject, MotionNow& motion) {
         auto found = g_motion.find(gameObject);
-        if (found == g_motion.end() || !found->second.hasVelocity) {
+        if (found == g_motion.end()) {
             return false;
         }
         auto const& record = found->second;
-        if (state.motionClock - record.clock > MOTION_STALE_SECONDS) {
-            return false;
-        }
-        // the object was moved again after the record (by something the tracker does
-        // not see): the record no longer describes it
-        if (std::abs(gameObject->m_positionX - record.x) > 0.5 || std::abs(gameObject->m_positionY - record.y) > 0.5) {
-            return false;
-        }
-        velocityX = record.vx;
-        velocityY = record.vy;
-        return true;
+        // a record only describes the object while nothing else has moved it since
+        bool positionMatches = std::abs(gameObject->m_positionX - record.x) <= 0.5 && std::abs(gameObject->m_positionY - record.y) <= 0.5;
+        bool angleMatches = std::abs(angleDelta(gameObject->getRotation(), record.angle)) <= 0.5;
+        motion.moves = record.hasVelocity && positionMatches && state.motionClock - record.clock <= MOTION_STALE_SECONDS;
+        motion.spins = record.hasSpin && angleMatches && state.motionClock - record.angleClock <= MOTION_STALE_SECONDS;
+        motion.orbits = motion.moves && motion.spins && record.hasOrbit;
+        motion.vx = record.vx;
+        motion.vy = record.vy;
+        motion.spin = record.spin;
+        motion.orbitX = record.orbitX;
+        motion.orbitY = record.orbitY;
+        return motion.moves || motion.spins;
     }
 
     void placeObject(GameObject* gameObject, double positionX, double positionY) {
@@ -10024,8 +10149,8 @@ finally {
             if (!gameObject || !isMotionType(gameObject)) {
                 continue;
             }
-            double velocityX = 0.0, velocityY = 0.0;
-            if (!motionVelocity(gameObject, velocityX, velocityY)) {
+            MotionNow motion;
+            if (!motionNow(gameObject, motion)) {
                 continue;
             }
             auto objectType = static_cast<unsigned>(gameObject->m_objectType);
@@ -10040,13 +10165,35 @@ finally {
             }
             double positionX = gameObject->m_positionX;
             double positionY = gameObject->m_positionY;
-            shifts.push_back({ gameObject, positionX, positionY, gameObject->m_lastPosition, gameObject->m_unmodifiedPositionX, gameObject->m_unmodifiedPositionY });
-            placeObject(gameObject, positionX + velocityX * lookahead, positionY + velocityY * lookahead);
+            float rotation = gameObject->getRotation();
+            shifts.push_back({ gameObject, positionX, positionY, gameObject->m_lastPosition, gameObject->m_unmodifiedPositionX,
+                gameObject->m_unmodifiedPositionY, rotation, motion.spins, gameObject->m_isRotationAligned });
+
+            double nextX = positionX, nextY = positionY;
+            if (motion.orbits) {
+                double turn = -motion.spin * lookahead * MOTION_PI / 180.0;
+                double cosine = std::cos(turn), sine = std::sin(turn);
+                double radiusX = positionX - motion.orbitX, radiusY = positionY - motion.orbitY;
+                nextX = motion.orbitX + radiusX * cosine - radiusY * sine;
+                nextY = motion.orbitY + radiusX * sine + radiusY * cosine;
+            }
+            else if (motion.moves) {
+                nextX = positionX + motion.vx * lookahead;
+                nextY = positionY + motion.vy * lookahead;
+            }
+            if (motion.spins) {
+                gameObject->setRotation(static_cast<float>(rotation + motion.spin * lookahead));
+            }
+            placeObject(gameObject, nextX, nextY);
         }
     }
 
     void unshiftMovers(std::vector<MotionShift>& shifts) {
         for (auto it = shifts.rbegin(); it != shifts.rend(); ++it) {
+            if (it->rotated) {
+                it->gameObject->setRotation(it->rotation);
+                it->gameObject->m_isRotationAligned = it->isRotationAligned;
+            }
             placeObject(it->gameObject, it->x, it->y);
             // whatever setPosition derived from the shifted position goes back too, so
             // the real game never sees a trace of the simulated move. The rect and box
@@ -11382,6 +11529,7 @@ class $modify(BufPlayLayer, PlayLayer) {
             state.ghostPlayer2 = ghost2;
             state.ghostLayerBaseIndex = state.ghostRenderLayer->getChildrenCount();
             say("buffer ready | {} | {} cycles", stageText(), stageKey());
+            say("moving objects: {}", state.predictMovingObjects ? "predicted" : "off (mod settings -> prediction)");
         }
         checkForUpdates(false);
         state.hasRealInput = false;
@@ -12111,6 +12259,8 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
         (void)self.setHookPriority("GJBaseGameLayer::gameEventTriggered", MOD_HOOK_PRIORITY);
         (void)self.setHookPriority("GJBaseGameLayer::playerWillSwitchMode", MOD_HOOK_PRIORITY);
         (void)self.setHookPriority("GJBaseGameLayer::moveObjects", MOD_HOOK_PRIORITY);
+        (void)self.setHookPriority("GJBaseGameLayer::rotateObjects", MOD_HOOK_PRIORITY);
+        (void)self.setHookPriority("GJBaseGameLayer::rotateObject", MOD_HOOK_PRIORITY);
     }
 
     bool canBeActivatedByPlayer(PlayerObject* playerObject, EffectGameObject* effectObject) {
@@ -12145,6 +12295,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                     auto* gameObject = nearbyObjects[index];
                     if (gameObject && isMotionType(gameObject) && (g_motion.contains(gameObject) || hasLeftStartPosition(gameObject))) {
                         recordMotion(gameObject);
+                        recordSpin(gameObject);
                     }
                 }
             }
@@ -12232,6 +12383,28 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
         shiftMovers(relevantObjects, motionShifts);
         GJBaseGameLayer::collisionCheckObjects(playerObject, &relevantObjects, static_cast<int>(relevantObjects.size()), deltaTime);
         unshiftMovers(motionShifts);
+    }
+
+    void rotateObjects(CCArray* objects, float rotation, CCPoint position, CCPoint offset, bool finished, bool unused) {
+        GJBaseGameLayer::rotateObjects(objects, rotation, position, offset, finished, unused);
+        if (state.isSimulating || !state.predictMovingObjects || !objects) {
+            return;
+        }
+        for (auto* gameObject : CCArrayExt<GameObject*>(objects)) {
+            if (gameObject && isMotionType(gameObject)) {
+                recordMotion(gameObject);
+                recordSpin(gameObject);
+            }
+        }
+    }
+
+    void rotateObject(GameObject* gameObject, float rotation) {
+        GJBaseGameLayer::rotateObject(gameObject, rotation);
+        if (state.isSimulating || !state.predictMovingObjects || !gameObject || !isMotionType(gameObject)) {
+            return;
+        }
+        recordMotion(gameObject);
+        recordSpin(gameObject);
     }
 
     void moveObjects(CCArray* objects, double deltaX, double deltaY, bool lockPlayerY) {
