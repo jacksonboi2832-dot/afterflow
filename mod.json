@@ -222,6 +222,17 @@
         "mac"
       ]
     },
+    "prediction-title": {
+      "type": "title",
+      "name": "prediction",
+      "description": "how the ghost reads the level"
+    },
+    "predict-moving-objects": {
+      "type": "bool",
+      "name": "predict moving objects",
+      "description": "the ghost tests clicks against where moving hazards and blocks will be, not where they are when you click. turn it off to compare against the old behaviour",
+      "default": true
+    },
     "ui-title": {
       "type": "title",
       "name": "ui customization",

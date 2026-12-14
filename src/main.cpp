@@ -1,4 +1,6 @@
 #include <Geode/Geode.hpp>
+#include <cmath>
+#include <unordered_map>
 #include <Geode/utils/general.hpp>
 #include <Geode/utils/async.hpp>
 #include <Geode/utils/cocos.hpp>
@@ -579,6 +581,13 @@ namespace {
         std::unordered_set<GameObject*> boostedOrbs;
         bool inOrbBoost = false;
         bool orbBoostAllowed = false;
+
+        // moving-object prediction (see the motion tracker above simulate()).
+        // motionClock advances with every real physics tick of player 1, so a
+        // velocity measured against it is in level units per second.
+        double motionClock = 0.0;
+        CCRect motionRiderRect1, motionRiderRect2;
+        float motionStepSeconds = TICK_DURATION;
     } state;
 
     HoldStats tapHoldHistory, robotHoldHistory;
@@ -3073,7 +3082,7 @@ finally {
         state.deathLogEnabled = false;
         state.explainEnabled = false;
         state.lowLatencyMode = false;
-        state.predictMovingObjects = false;
+        state.predictMovingObjects = Mod::get()->getSettingValue<bool>("predict-moving-objects");
         state.shipMaxDelayTicks = 4;
         state.shipSpamGapTicks = 6;
         state.clickBetweenFramesSync = true;
@@ -9480,6 +9489,7 @@ finally {
         state.simulationDisabledObjects.clear();
         state.harmlessObjects.clear();
         state.probeOrbCandidates.clear();
+        clearMotion();
         state.intendedOrbObject = nullptr;
         state.pressOrbRingObject = nullptr;
         state.firstOrbRingObject = nullptr;
@@ -9865,6 +9875,202 @@ finally {
         }
     }
 
+    // ---------------------------------------------------------------- motion tracker
+    // The ghost runs its collisions against the level as it is at the moment of the
+    // click. Objects driven by move triggers (moving saws, sliding spikes, moving
+    // blocks) keep going in the real game, so a ghost that checks them where they are
+    // now gets the verdict wrong: it holds back clicks that were fine and lets
+    // through clicks that run into a hazard that is about to arrive.
+    //
+    // The tracker measures how fast every moving collidable object is going, from
+    // the real game only (never from a simulation), and the simulated collision pass
+    // places each of those objects where that velocity puts it at the simulated tick,
+    // then puts it straight back. Nothing outside a single collision call ever sees
+    // a moved object.
+    //
+    // Limits, on purpose: motion is extrapolated in a straight line at the current
+    // speed (eased moves and moves that stop mid-window are approximated), rotation is
+    // not predicted, and the extrapolation is capped at MOTION_MAX_LOOKAHEAD_SECONDS.
+
+    constexpr double MOTION_STALE_SECONDS = 0.05;          // a mover that has not moved for this long is treated as stopped
+    constexpr double MOTION_MAX_SAMPLE_GAP_SECONDS = 0.1;  // two position changes further apart than this give no velocity
+    constexpr double MOTION_MAX_SPEED = 6000.0;            // units/s; above this it was a teleport, not a move
+    constexpr double MOTION_MIN_SPEED = 1.0;               // units/s; below this it is standing still
+    constexpr double MOTION_MAX_LOOKAHEAD_SECONDS = 0.6;
+    constexpr double MOTION_POSITION_EPSILON = 0.001;
+    constexpr float MOTION_RIDER_MARGIN = 4.f;
+    constexpr size_t MOTION_TABLE_LIMIT = 20000;
+
+    constexpr uint64_t MOTION_OBJECT_TYPES = COLLIDING_OBJECT_TYPES;
+    constexpr uint64_t MOTION_SOLID_TYPES = typeBit(GameObjectType::Solid) | typeBit(GameObjectType::Slope);
+
+    struct MotionRecord {
+        double x = 0.0, y = 0.0;          // last position seen
+        double clock = -1.0;              // motion clock of the last position change
+        double anchorX = 0.0, anchorY = 0.0;
+        double anchorClock = -1.0;        // position as of an earlier tick, for the velocity
+        double vx = 0.0, vy = 0.0;
+        bool hasVelocity = false;
+    };
+
+    std::unordered_map<GameObject*, MotionRecord> g_motion;
+
+    struct MotionShift {
+        GameObject* gameObject;
+        double x, y;
+        CCPoint lastPosition;
+        float unmodifiedX, unmodifiedY;
+    };
+
+    void clearMotion() {
+        g_motion.clear();
+    }
+
+    bool isMotionType(GameObject* gameObject) {
+        auto objectType = static_cast<unsigned>(gameObject->m_objectType);
+        return objectType < 64 && (MOTION_OBJECT_TYPES & (1ull << objectType)) != 0;
+    }
+
+    void recordMotion(GameObject* gameObject) {
+        double positionX = gameObject->m_positionX;
+        double positionY = gameObject->m_positionY;
+        double now = state.motionClock;
+        auto found = g_motion.find(gameObject);
+        if (found == g_motion.end()) {
+            if (g_motion.size() >= MOTION_TABLE_LIMIT) {
+                return;
+            }
+            auto& record = g_motion[gameObject];
+            record.x = positionX;
+            record.y = positionY;
+            record.clock = now;
+            return;
+        }
+        auto& record = found->second;
+        if (std::abs(positionX - record.x) < MOTION_POSITION_EPSILON && std::abs(positionY - record.y) < MOTION_POSITION_EPSILON) {
+            return;
+        }
+        if (record.clock != now) {
+            // first change on this tick: the previous position becomes the anchor
+            record.anchorX = record.x;
+            record.anchorY = record.y;
+            record.anchorClock = record.clock;
+            record.clock = now;
+        }
+        // a second change on the same tick (two move triggers on one group) just
+        // moves the end point; the anchor stays where the tick started
+        record.x = positionX;
+        record.y = positionY;
+        record.hasVelocity = false;
+        double elapsed = record.clock - record.anchorClock;
+        if (record.anchorClock < 0.0 || elapsed <= 0.0 || elapsed > MOTION_MAX_SAMPLE_GAP_SECONDS) {
+            return;
+        }
+        double velocityX = (record.x - record.anchorX) / elapsed;
+        double velocityY = (record.y - record.anchorY) / elapsed;
+        double speed = std::sqrt(velocityX * velocityX + velocityY * velocityY);
+        if (speed < MOTION_MIN_SPEED || speed > MOTION_MAX_SPEED) {
+            return;
+        }
+        record.vx = velocityX;
+        record.vy = velocityY;
+        record.hasVelocity = true;
+    }
+
+    // a cheap filter for the per-tick sampling of the real player's neighbourhood:
+    // an object that sits on its level-data position has never been moved
+    bool hasLeftStartPosition(GameObject* gameObject) {
+        return std::abs(gameObject->m_positionX - gameObject->m_startPosition.x) > 0.01 ||
+               std::abs(gameObject->m_positionY - gameObject->m_startPosition.y) > 0.01;
+    }
+
+    bool motionVelocity(GameObject* gameObject, double& velocityX, double& velocityY) {
+        auto found = g_motion.find(gameObject);
+        if (found == g_motion.end() || !found->second.hasVelocity) {
+            return false;
+        }
+        auto const& record = found->second;
+        if (state.motionClock - record.clock > MOTION_STALE_SECONDS) {
+            return false;
+        }
+        // the object was moved again after the record (by something the tracker does
+        // not see): the record no longer describes it
+        if (std::abs(gameObject->m_positionX - record.x) > 0.5 || std::abs(gameObject->m_positionY - record.y) > 0.5) {
+            return false;
+        }
+        velocityX = record.vx;
+        velocityY = record.vy;
+        return true;
+    }
+
+    void placeObject(GameObject* gameObject, double positionX, double positionY) {
+        gameObject->setPosition(CCPoint(static_cast<float>(positionX), static_cast<float>(positionY)));
+        gameObject->m_positionX = positionX;
+        gameObject->m_positionY = positionY;
+        gameObject->m_isObjectRectDirty = true;
+        gameObject->m_isOrientedBoxDirty = true;
+    }
+
+    // called once per simulated collision pass with the objects that pass will test
+    void shiftMovers(GameObjectList const& objects, std::vector<MotionShift>& shifts) {
+        shifts.clear();
+        if (!state.predictMovingObjects || g_motion.empty()) {
+            return;
+        }
+        double lookahead = std::min((state.simulationTick + 1) * static_cast<double>(state.motionStepSeconds), MOTION_MAX_LOOKAHEAD_SECONDS);
+        for (auto* gameObject : objects) {
+            if (!gameObject || !isMotionType(gameObject)) {
+                continue;
+            }
+            double velocityX = 0.0, velocityY = 0.0;
+            if (!motionVelocity(gameObject, velocityX, velocityY)) {
+                continue;
+            }
+            auto objectType = static_cast<unsigned>(gameObject->m_objectType);
+            if (objectType < 64 && (MOTION_SOLID_TYPES & (1ull << objectType))) {
+                // a block the real player is riding carries the real player with it; the
+                // ghost is not carried, so moving it would drop or crush the ghost for
+                // no reason. Riding blocks stay where they are, as before.
+                auto const& objectRect = gameObject->getObjectRect();
+                if (objectRect.intersectsRect(state.motionRiderRect1) || objectRect.intersectsRect(state.motionRiderRect2)) {
+                    continue;
+                }
+            }
+            double positionX = gameObject->m_positionX;
+            double positionY = gameObject->m_positionY;
+            shifts.push_back({ gameObject, positionX, positionY, gameObject->m_lastPosition, gameObject->m_unmodifiedPositionX, gameObject->m_unmodifiedPositionY });
+            placeObject(gameObject, positionX + velocityX * lookahead, positionY + velocityY * lookahead);
+        }
+    }
+
+    void unshiftMovers(std::vector<MotionShift>& shifts) {
+        for (auto it = shifts.rbegin(); it != shifts.rend(); ++it) {
+            placeObject(it->gameObject, it->x, it->y);
+            // whatever setPosition derived from the shifted position goes back too, so
+            // the real game never sees a trace of the simulated move. The rect and box
+            // stay dirty: they were cached at the shifted spot and must be rebuilt.
+            it->gameObject->m_lastPosition = it->lastPosition;
+            it->gameObject->m_unmodifiedPositionX = it->unmodifiedX;
+            it->gameObject->m_unmodifiedPositionY = it->unmodifiedY;
+        }
+        shifts.clear();
+    }
+
+    void prepareMotionForSim(PlayerObject* player1, PlayerObject* player2) {
+        float stepSeconds = state.tickLengthSeconds;
+        state.motionStepSeconds = (stepSeconds > 0.001f && stepSeconds < 0.1f) ? stepSeconds : TICK_DURATION;
+        auto riderRect = [](PlayerObject* playerObject) {
+            CCRect rect = playerObject->getObjectRect();
+            rect.origin.x -= MOTION_RIDER_MARGIN;
+            rect.origin.y -= MOTION_RIDER_MARGIN;
+            rect.size.width += MOTION_RIDER_MARGIN * 2.f;
+            rect.size.height += MOTION_RIDER_MARGIN * 2.f;
+            return rect;
+        };
+        state.motionRiderRect1 = riderRect(player1);
+        state.motionRiderRect2 = player2 ? riderRect(player2) : state.motionRiderRect1;
+    }
+
     enum class SimEnd { Ok, StopSearch };
 
     int simulate(PlayLayer* gameLayer, PlayerObject* player1, PlayerObject* player2, bool isDual, int delayTicks, bool isDown, int horizonTicks, int releaseAfterTicks,
@@ -9899,6 +10105,7 @@ finally {
         if (isSecondPlayer) {
             copyState(state.ghostPlayer2, player2);
         }
+        prepareMotionForSim(player1, isSecondPlayer ? player2 : nullptr);
         state.isHeld1 = state.isHeld2 = state.hasAppliedInput;
         state.isAuto1 = state.isAuto2 = false;
         state.autoReleaseTick1 = state.autoReleaseTick2 = -1;
@@ -11196,6 +11403,9 @@ class $modify(BufPlayLayer, PlayLayer) {
     void resetLevel() {
         resetPending();
         forgetPress();
+        // a restart puts every moved object back in one step, which would read as a
+        // burst of speed; start measuring again from the restored layout
+        clearMotion();
         state.hasRealInput = false;
         state.hasAppliedInput = false;
         state.wasAutoReleased = false;
@@ -11670,6 +11880,7 @@ class $modify(BufPlayerObject, PlayerObject) {
         auto* gameLayer = GameManager::get()->m_playLayer;
         if (gameLayer && this == gameLayer->m_player1 && !gameLayer->m_isPaused) {
             ++currentTick;
+            state.motionClock += deltaTime > 0.f ? deltaTime : TICK_DURATION;
             if (state.isEnabled) {
                 deliverPending(gameLayer, this);
             }
@@ -11897,6 +12108,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
         (void)self.setHookPriority("GJBaseGameLayer::flipGravity", MOD_HOOK_PRIORITY);
         (void)self.setHookPriority("GJBaseGameLayer::gameEventTriggered", MOD_HOOK_PRIORITY);
         (void)self.setHookPriority("GJBaseGameLayer::playerWillSwitchMode", MOD_HOOK_PRIORITY);
+        (void)self.setHookPriority("GJBaseGameLayer::moveObjects", MOD_HOOK_PRIORITY);
     }
 
     bool canBeActivatedByPlayer(PlayerObject* playerObject, EffectGameObject* effectObject) {
@@ -11923,6 +12135,17 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
 
     void collisionCheckObjects(PlayerObject* playerObject, GameObjectList* gameObjects, int gameObjectCount, float deltaTime) {
         if (!state.isSimulating) {
+            if (state.predictMovingObjects && gameObjects && !isGhost(playerObject)) {
+                // the objects around the real player, every tick: catches movers whose
+                // motion does not go through moveObjects (see the hook below)
+                auto& nearbyObjects = *gameObjects;
+                for (int index = 0; index < gameObjectCount; ++index) {
+                    auto* gameObject = nearbyObjects[index];
+                    if (gameObject && isMotionType(gameObject) && (g_motion.contains(gameObject) || hasLeftStartPosition(gameObject))) {
+                        recordMotion(gameObject);
+                    }
+                }
+            }
             GJBaseGameLayer::collisionCheckObjects(playerObject, gameObjects, gameObjectCount, deltaTime);
             return;
         }
@@ -12003,7 +12226,22 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 }
             }
         }
+        static std::vector<MotionShift> motionShifts;
+        shiftMovers(relevantObjects, motionShifts);
         GJBaseGameLayer::collisionCheckObjects(playerObject, &relevantObjects, static_cast<int>(relevantObjects.size()), deltaTime);
+        unshiftMovers(motionShifts);
+    }
+
+    void moveObjects(CCArray* objects, double deltaX, double deltaY, bool lockPlayerY) {
+        GJBaseGameLayer::moveObjects(objects, deltaX, deltaY, lockPlayerY);
+        if (state.isSimulating || !state.predictMovingObjects || !objects) {
+            return;
+        }
+        for (auto* gameObject : CCArrayExt<GameObject*>(objects)) {
+            if (gameObject && isMotionType(gameObject)) {
+                recordMotion(gameObject);
+            }
+        }
     }
 
     void handleButton(bool isDown, int buttonId, bool isFirstPlayer) {
