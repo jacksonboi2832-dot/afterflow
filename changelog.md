@@ -1,4 +1,4 @@
-# unreleased
+# v2.29.13
 - **moving objects are predicted.** the ghost used to test every click against the level frozen at the moment of the click, so on levels with moving saws, sliding spikes or moving blocks it held back clicks that were fine and let through clicks that ran into a hazard that was about to arrive. Afterflow now measures how fast every moving collidable is going (from the real game only, through `moveObjects` and the real player's collision pass) and, inside each simulated collision check, places those objects where that speed puts them at the simulated tick, then puts them straight back. Blocks the real player is riding are left alone, since the ghost is not carried by them. Motion is extrapolated in a straight line for up to 0.6s; rotation is not predicted. New setting `predict moving objects` (on by default) under mod settings -> afterflow -> prediction, to compare against the old behaviour.
 
 # v2.29.12
